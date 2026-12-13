@@ -84,7 +84,7 @@ def train_map(
     ckpt_prefix = f"nidhogg_{map_name}"
     latest_path = save_path / f"{ckpt_prefix}_latest.pt"
 
-    limits = HumanLimitsConfig() if human_limits else HumanLimitsConfig.raw_parity()
+    limits = HumanLimitsConfig() if human_limits else HumanLimitsConfig.god_live_parity()
     eff_gamma = float(gamma) if float(gamma) > 0.0 else (0.997 ** (frame_skip / 2.0))
     ppo_cfg = PPOConfig(
         rollout_steps=rollout_steps, minibatches=minibatches, epochs=epochs,

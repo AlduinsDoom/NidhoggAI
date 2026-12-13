@@ -680,7 +680,7 @@ NH_HD inline void build_actor_obs_half0(
     uint32_t op_pf = (vs.flags >> (op == 0 ? 4 : 16)) & 0xFFFu;
     bool me_vis = ((me_pf & 1u) != 0) && (!cfg.enabled || !cfg.viewport_only || in_viewport(me_x, me_y, vs.cam_x, vs.cam_y));
     bool op_in_view = ((op_pf & 1u) != 0) && (!cfg.enabled || !cfg.viewport_only || in_viewport(op_x, op_y, vs.cam_x, vs.cam_y));
-    uint32_t op_hide = (nh_map_has_grass(env.map_id) && cfg.enabled) ? ((op_pf >> 10) & 3u) : 0u;
+    uint32_t op_hide = (nh_map_has_grass(env.map_id) && cfg.enabled && cfg.viewport_only) ? ((op_pf >> 10) & 3u) : 0u;
     bool op_vis = op_in_view && (op_hide == 0u);
     bool op_rustle = op_in_view && (op_hide == 1u);
 
@@ -1027,7 +1027,7 @@ NH_HD inline void build_actor_obs_half0_soa(
     uint32_t op_pf = (flags >> (op == 0 ? 4 : 16)) & 0xFFFu;
     bool me_vis = (me_pf & 1u) && (!cfg.enabled || !cfg.viewport_only || in_viewport(me_x, me_y, cam_x, cam_y));
     bool op_in_view = (op_pf & 1u) && (!cfg.enabled || !cfg.viewport_only || in_viewport(op_x, op_y, cam_x, cam_y));
-    uint32_t op_hide = (nh_map_has_grass(env.map_id) && cfg.enabled) ? ((op_pf >> 10) & 3u) : 0u;
+    uint32_t op_hide = (nh_map_has_grass(env.map_id) && cfg.enabled && cfg.viewport_only) ? ((op_pf >> 10) & 3u) : 0u;
     bool op_vis = op_in_view && (op_hide == 0u);
     bool op_rustle = op_in_view && (op_hide == 1u);
     out_op_vis = op_vis;
@@ -1171,7 +1171,7 @@ NH_HD inline void build_actor_obs(
     float op_y = do_q ? floorf(vs.p_y[op]) : vs.p_y[op];
     uint32_t op_pf = (vs.flags >> (op == 0 ? 4 : 16)) & 0xFFFu;
     bool op_in_view = ((op_pf & 1u) != 0) && (!cfg.enabled || !cfg.viewport_only || in_viewport(op_x, op_y, vs.cam_x, vs.cam_y));
-    uint32_t op_hide = (nh_map_has_grass(env.map_id) && cfg.enabled) ? ((op_pf >> 10) & 3u) : 0u;
+    uint32_t op_hide = (nh_map_has_grass(env.map_id) && cfg.enabled && cfg.viewport_only) ? ((op_pf >> 10) & 3u) : 0u;
     bool op_vis = op_in_view && (op_hide == 0u);
     build_actor_obs_v2_terrain(env, vs.room_idx, vs.cam_x, vs.cam_y, me_x, me_y, op_vis, op_x, op_y, pi, out + 184);
 }

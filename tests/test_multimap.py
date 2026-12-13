@@ -420,3 +420,44 @@ def test_v2_exploiter_net2net_and_alien_cuda_smoke(tmp_path: Path):
     assert (tmp_path / "v3_rnad_ema.pt").exists()
     ec = torch.load(tmp_path / "v3_rnad_ema.pt", map_location="cpu", weights_only=False)
     assert ec.get("is_ema") is True and ec["arch_version"] == 2
+
+
+def test_god_live_parity_xray_and_min_hold():
+    """Verify god_live_parity() keeps full Wilds/Cemetery X-ray sight while enforcing 0-3f OS-lag DR and 2f clean holds."""
+    cfg = HumanLimitsConfig.god_live_parity()
+    assert cfg.enabled and (not cfg.viewport_only) and cfg.min_hold_frames == 2
+    assert cfg.vis_delay_min == 0 and cfg.vis_delay_max == 3
+
+    # 1) Full X-ray sight through Wilds tall grass even when opponent crouches still!
+    gl = HumanLimitsConfig.god_live_parity()
+    gl.vis_delay_min = 0
+    gl.vis_delay_max = 0
+    sim = FastNidhoggSim(num_envs=1, device="cpu", start_mode=1, max_steps=0, limits=gl, map_id="wilds")
+    sim.reset(seed=21)
+    sim.set_room(0, 1, right_of_way=0)
+    sim.set_player_pose(0, 0, x=370.0, y=160.0, hspd=0.0, vspd=0.0, state=29, stance=3, weap_type=2, facing=1, weap_vis=1)
+    sim.set_player_pose(0, 1, x=480.0, y=160.0, hspd=0.0, vspd=0.0, state=9, stance=2, weap_type=2, facing=-1, weap_vis=1)
+    for _ in range(4):
+        ao, _, _, _, _ = sim.step(_act_pair(0, 1 << BUTTON_DOWN), frame_skip=1, auto_reset=False)
+    assert float(ao[0, 0, 44]) == 1.0, f"God-Bot must keep X-ray sight in Wilds grass (got {float(ao[0, 0, 44])})"
+    sim.close()
+
+    # 2) Clean >=2f Attack hold enforcement (0 dropped 1-frame pulses!)
+    sim2 = FastNidhoggSim(num_envs=8, device="cpu", start_mode=1, max_steps=300, limits=cfg, map_id="castle")
+    ao, _ = sim2.reset(seed=99)
+    prev = torch.zeros(8, dtype=torch.bool)
+    rlen = torch.zeros(8, dtype=torch.int32)
+    short_pulses = 0
+    for t in range(30):
+        act = torch.zeros((8, 2), dtype=torch.uint8)
+        if t % 3 == 0:
+            act[:, 0] = 1 << BUTTON_ATTACK
+        ao, _, _, _, _ = sim2.step(act, frame_skip=1)
+        cur = ao[:, 0, 105] > 0.5
+        ended = prev & (~cur)
+        if ended.any():
+            short_pulses += int((rlen[ended] < 2).sum().item())
+        rlen = torch.where(cur, rlen + 1, torch.zeros_like(rlen))
+        prev = cur
+    assert short_pulses == 0
+    sim2.close()

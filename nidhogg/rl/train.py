@@ -56,7 +56,7 @@ def train(
     save_path = Path(save_dir)
     save_path.mkdir(parents=True, exist_ok=True)
 
-    limits = HumanLimitsConfig() if human_limits else HumanLimitsConfig.raw_parity()
+    limits = HumanLimitsConfig() if human_limits else HumanLimitsConfig.god_live_parity()
     ppo_cfg = PPOConfig(
         rollout_steps=rollout_steps, minibatches=minibatches, epochs=epochs, lr=lr, target_kl=target_kl,
     )

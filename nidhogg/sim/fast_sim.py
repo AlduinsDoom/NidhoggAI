@@ -168,6 +168,24 @@ class HumanLimitsConfig:
             efference_frames=14,
         )
 
+    @classmethod
+    def god_live_parity(cls) -> "HumanLimitsConfig":
+        """Unrestricted 60Hz God-Bot mode with live Win32 OS-lag immunity (0-3f DR + 2f clean holds + full X-ray sight)."""
+        return cls(
+            enabled=True,
+            vis_delay_min=0,
+            vis_delay_max=3,
+            min_hold_frames=2,
+            same_repress_cd=0,
+            opp_reversal_cd=0,
+            viewport_only=False,
+            quantize_pixels=False,
+            motor_jitter_prob=0.0,
+            vel_noise_std=0.0,
+            drift_prob=0.02,
+            efference_frames=14,
+        )
+
     def to_cstruct(self) -> _HumanLimitsCStruct:
         return _HumanLimitsCStruct(
             enabled=1 if self.enabled else 0,

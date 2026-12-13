@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import ctypes.wintypes as wt
+import dataclasses
 import math
 import random
 import re
@@ -187,25 +188,34 @@ class SafeKeyboardDriver:
         self.button_to_key = button_to_key
         self.held_mask: int = 0
 
-    def _send_key(self, key_name: str, down: bool) -> None:
+    def _make_input(self, key_name: str, down: bool) -> _INPUT:
         vk, scan, ext = KEY_SPECS[key_name]
         flags = 0
         if ext:
             flags |= KEYEVENTF_EXTENDEDKEY
         if not down:
             flags |= KEYEVENTF_KEYUP
-        inp = _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk, scan, flags, 0, None)))
-        user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+        return _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk, scan, flags, 0, None)))
 
     def apply_mask(self, mask: int) -> None:
         mask &= 0x3F
         diff = self.held_mask ^ mask
         if diff == 0:
             return
+        # Send all releases then presses in ONE atomic Win32 SendInput batch so multi-key combos
+        # (e.g. UP+ATTACK, DOWN+ATTACK, LEFT->RIGHT) land in the exact same GameMaker poll tick!
+        events: List[_INPUT] = []
         for b in range(6):
             bit = 1 << b
-            if diff & bit:
-                self._send_key(self.button_to_key[b], down=bool(mask & bit))
+            if (diff & bit) and not (mask & bit):
+                events.append(self._make_input(self.button_to_key[b], down=False))
+        for b in range(6):
+            bit = 1 << b
+            if (diff & bit) and (mask & bit):
+                events.append(self._make_input(self.button_to_key[b], down=True))
+        if events:
+            arr = (_INPUT * len(events))(*events)
+            user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
         self.held_mask = mask
 
     def release_all(self) -> None:
@@ -334,6 +344,13 @@ class LiveHumanMotorAndObs:
     def set_player(self, pi: int) -> None:
         self.pi = 0 if pi == 0 else 1
         self.goal_dir = 1.0 if self.pi == 0 else -1.0
+
+    def set_limits(self, limits: HumanLimitsConfig) -> None:
+        self.cfg = limits
+        self.cur_delay = (
+            max(self.cfg.vis_delay_min, min(self.cfg.vis_delay_max, self.cur_delay))
+            if self.cfg.enabled else 0
+        )
 
     def reset(self) -> None:
         self.vis_ring.clear()
@@ -487,10 +504,19 @@ class LiveHumanMotorAndObs:
         else:
             self.vis_ring.appendleft(entry)
 
-        # Calibrate software visual ring for unavoidable OS SendInput -> GameMaker polling lag (~2f),
-        # so total end-to-end reaction latency + efference copy phase matches training (11-14f) 1-to-1!
-        reported_delay = self.cur_delay if self.cfg.enabled else 0
-        ring_delay = min(max(0, reported_delay - self.os_lag_frames), len(self.vis_ring) - 1)
+        # Calibrate software visual ring for unavoidable OS SendInput -> GameMaker polling lag (~1-2f):
+        #  - Human-Limited (viewport_only=True, 11-14f): subtract OS lag from ring so total delay stays 11-14f.
+        #  - God-Bot Live-Parity (viewport_only=False, 0-3f): NEVER add artificial ring delay (ring_delay=0) and
+        #    report the exact calibrated OS lag into obs[15] so efference-copy phase matches training 1-to-1!
+        if not self.cfg.enabled:
+            reported_delay = 0
+            ring_delay = 0
+        elif not self.cfg.viewport_only:
+            reported_delay = min(self.cfg.vis_delay_max, max(self.cfg.vis_delay_min, self.os_lag_frames))
+            ring_delay = 0
+        else:
+            reported_delay = self.cur_delay
+            ring_delay = min(max(0, reported_delay - self.os_lag_frames), len(self.vis_ring) - 1)
         (
             v_gmid, cam_x, cam_y, row, vp0, vp1,
             vweaps, vdoors_live, vsmoosh, vclouds, vdefs, vgrass,
@@ -528,7 +554,7 @@ class LiveHumanMotorAndObs:
 
         def wilds_hide_level(p: Optional[LivePlayerSnapshot]) -> int:
             """Fair-human Wilds/Cemetery tall-grass occlusion matching nidhogg_human.cuh 1-to-1 (0=vis, 1=rustle, 2=hidden)."""
-            if vmap_id not in (3, 4) or p is None or not self.cfg.enabled:
+            if vmap_id not in (3, 4) or p is None or not self.cfg.enabled or not self.cfg.viewport_only:
                 return 0
             if not p.on_ground and not _is_crouched(p.state):
                 return 0
@@ -796,14 +822,33 @@ class LiveHumanMotorAndObs:
         return torch.tensor(obs, dtype=torch.float32).unsqueeze(0), room_changed
 
 
-def _load_model(ckpt_path: Path, device: torch.device) -> Tuple[NidhoggActorCritic, int, float, bool, int]:
+def _parse_ckpt_limits(lim_dict: object, ckpt_human_limits: bool) -> HumanLimitsConfig:
+    if isinstance(lim_dict, dict) and lim_dict:
+        valid = {f.name for f in dataclasses.fields(HumanLimitsConfig)}
+        filtered = {k: v for k, v in lim_dict.items() if k in valid}
+        if filtered:
+            return HumanLimitsConfig(**filtered)
+    return HumanLimitsConfig() if ckpt_human_limits else HumanLimitsConfig.raw_parity()
+
+
+def _resolve_live_limits(ckpt_hl: bool, ckpt_lim: HumanLimitsConfig, cli_no_human: bool) -> HumanLimitsConfig:
+    if (not cli_no_human) and ckpt_hl:
+        return ckpt_lim if (ckpt_lim.enabled and ckpt_lim.viewport_only) else HumanLimitsConfig()
+    # Unrestricted God-Bot: preserve god_live_parity (0-3f OS-lag immunity + 2f clean holds + X-ray sight)
+    if (not ckpt_hl) and ckpt_lim.enabled and (not ckpt_lim.viewport_only):
+        return ckpt_lim
+    return HumanLimitsConfig.raw_parity()
+
+
+def _load_model(ckpt_path: Path, device: torch.device) -> Tuple[NidhoggActorCritic, int, float, bool, int, HumanLimitsConfig]:
     mtime = ckpt_path.stat().st_mtime
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     model = load_model_from_ckpt(ckpt, device=device, use_bf16=False, eval_mode=True)
     lim_dict = ckpt.get("limits", {})
     ckpt_human_limits = bool(ckpt.get("human_limits", lim_dict.get("enabled", True) if isinstance(lim_dict, dict) else True))
     ckpt_frame_skip = max(1, int(ckpt.get("frame_skip", 2)))
-    return model, int(ckpt.get("update", 0)), mtime, ckpt_human_limits, ckpt_frame_skip
+    ckpt_limits = _parse_ckpt_limits(lim_dict, ckpt_human_limits)
+    return model, int(ckpt.get("update", 0)), mtime, ckpt_human_limits, ckpt_frame_skip, ckpt_limits
 
 
 def main() -> None:
@@ -836,9 +881,9 @@ def main() -> None:
         raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
 
     device = select_device(args.device)
-    model_cache: Dict[Path, Tuple[NidhoggActorCritic, int, float, bool, int]] = {}
+    model_cache: Dict[Path, Tuple[NidhoggActorCritic, int, float, bool, int, HumanLimitsConfig]] = {}
 
-    def get_model(path: Path) -> Tuple[NidhoggActorCritic, int, float, bool, int]:
+    def get_model(path: Path) -> Tuple[NidhoggActorCritic, int, float, bool, int, HumanLimitsConfig]:
         resolved = path.resolve()
         mt = resolved.stat().st_mtime
         entry = model_cache.get(resolved)
@@ -849,17 +894,22 @@ def main() -> None:
 
     active_ckpt_path = ckpt_path.resolve()
     active_map_name = "castle"
-    model, upd_num, last_mtime, ckpt_human_limits, ckpt_frame_skip = get_model(active_ckpt_path)
+    model, upd_num, last_mtime, ckpt_human_limits, ckpt_frame_skip, ckpt_limits = get_model(active_ckpt_path)
     use_human_limits = (not args.no_human_limits) and ckpt_human_limits
     eff_frame_skip = args.frame_skip if args.frame_skip > 0 else ckpt_frame_skip
-    print(f"[NidhoggLive] Loaded {active_ckpt_path.name} (V{model.arch_version}, obs={model.obs_actor_dim}, update {upd_num}, human_limits={use_human_limits}, {60//eff_frame_skip}Hz fs={eff_frame_skip}) on {device}")
+    limits = _resolve_live_limits(ckpt_human_limits, ckpt_limits, args.no_human_limits)
+    mode_tag = (
+        f"human({limits.vis_delay_min}-{limits.vis_delay_max}f)"
+        if (limits.enabled and limits.viewport_only)
+        else (f"god-live({limits.vis_delay_min}-{limits.vis_delay_max}f,hold>={limits.min_hold_frames}f,xray)" if limits.enabled else "god-raw(0f,xray)")
+    )
+    print(f"[NidhoggLive] Loaded {active_ckpt_path.name} (V{model.arch_version}, obs={model.obs_actor_dim}, update {upd_num}, mode={mode_tag}, {60//eff_frame_skip}Hz fs={eff_frame_skip}) on {device}")
     print(f"[NidhoggLive] All 5 Maps supported (Castle, Mines, Clouds, Wilds, Cemetery) | auto_map={not args.no_auto_map}")
     print(f"[NidhoggLive] Controls ({args.keys}): {KEY_PRESETS[args.keys]} | Auto-locks onto Yellow (P0 ->) or Orange (<- P1)!")
     print("[NidhoggLive] Hotkeys: F8 = Swap Yellow/Orange | F9 = Pause/Resume AI | F10 or Ctrl+C = Exit")
     print("[NidhoggLive] Waiting for Steam Nidhogg.exe (Local/Singleplayer match on ANY map — focus game window)...")
 
     kbd = SafeKeyboardDriver(KEY_PRESETS[args.keys])
-    limits = HumanLimitsConfig() if use_human_limits else HumanLimitsConfig.raw_parity()
     active_player = args.player
     auto_os_lag = args.os_lag_frames < 0
     init_os_lag = 1 if auto_os_lag else max(0, min(4, args.os_lag_frames))
@@ -933,11 +983,13 @@ def main() -> None:
                 try:
                     mt = active_ckpt_path.stat().st_mtime
                     if mt > last_mtime + 0.5:
-                        model, upd_num, last_mtime, _, ckpt_fs = get_model(active_ckpt_path)
+                        model, upd_num, last_mtime, ck_hl, ckpt_fs, ck_lim = get_model(active_ckpt_path)
+                        limits = _resolve_live_limits(ck_hl, ck_lim, args.no_human_limits)
+                        bridge.set_limits(limits)
                         if args.frame_skip <= 0:
                             eff_frame_skip = ckpt_fs
                         hx = model.init_hidden(1, device)
-                        print(f"\n[NidhoggLive] Hot-reloaded NEW checkpoint {active_ckpt_path.name} -> update {upd_num} ({60//eff_frame_skip}Hz)!")
+                        print(f"\n[NidhoggLive] Hot-reloaded NEW checkpoint {active_ckpt_path.name} -> update {upd_num} ({60//eff_frame_skip}Hz, delay={limits.vis_delay_min}-{limits.vis_delay_max}f, hold>={limits.min_hold_frames}f)!")
                 except Exception:
                     pass
 
@@ -1005,11 +1057,13 @@ def main() -> None:
                 if det_map is not None and spec_ckpt is not None and spec_ckpt.resolve() != active_ckpt_path:
                     active_ckpt_path = spec_ckpt.resolve()
                     active_map_name = det_map
-                    model, upd_num, last_mtime, _, ckpt_fs = get_model(active_ckpt_path)
+                    model, upd_num, last_mtime, ck_hl, ckpt_fs, ck_lim = get_model(active_ckpt_path)
+                    limits = _resolve_live_limits(ck_hl, ck_lim, args.no_human_limits)
+                    bridge.set_limits(limits)
                     if args.frame_skip <= 0:
                         eff_frame_skip = ckpt_fs
                     hx = model.init_hidden(1, device)
-                    print(f"\n[NidhoggLive] Map [{det_map.upper()}] -> routed to specialist {active_ckpt_path.name} (upd={upd_num}, {60//eff_frame_skip}Hz)!")
+                    print(f"\n[NidhoggLive] Map [{det_map.upper()}] -> routed to specialist {active_ckpt_path.name} (upd={upd_num}, {60//eff_frame_skip}Hz, delay={limits.vis_delay_min}-{limits.vis_delay_max}f)!")
                 elif det_map is not None:
                     active_map_name = det_map
 
@@ -1106,9 +1160,14 @@ def main() -> None:
                                     if med != bridge.os_lag_frames or (last_logged_lag == -1 and len(lag_samples) == 5):
                                         bridge.os_lag_frames = med
                                         last_logged_lag = med
+                                        cal_note = (
+                                            f"total human delay stays exact {bridge.cfg.vis_delay_min}-{bridge.cfg.vis_delay_max}f"
+                                            if (bridge.cfg.enabled and bridge.cfg.viewport_only)
+                                            else (f"synced live God-Bot obs delay={min(bridge.cfg.vis_delay_max, max(bridge.cfg.vis_delay_min, med))}f, ring=0f" if bridge.cfg.enabled else "raw 0f mode")
+                                        )
                                         print(
                                             f"\n[NidhoggLive] Auto-calibrated OS input lag -> {med}f (~{med * 16.7:.0f}ms) "
-                                            f"from {len(lag_samples)} live actions (total human delay stays exact 11-14f)!"
+                                            f"from {len(lag_samples)} live actions ({cal_note})!"
                                         )
                                 break
 
