@@ -361,6 +361,7 @@ class NidhoggActorCritic(nn.Module):
         need_logp: bool = True,
         need_entropy: bool = True,
         temperature: float = 1.0,
+        save_logits: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]:
         """Single-step rollout inference (fused head + vectorized Gumbel-max sampling)."""
         actor_post_fn = self._compiled_fns.get("actor_post", self.actor_post)
@@ -385,6 +386,8 @@ class NidhoggActorCritic(nn.Module):
             feat = post_res_fn(feat)
 
         all_logits = self._compiled_fns.get("action_head", self.action_head)(feat).float()
+        if save_logits:
+            self._last_logits = all_logits.detach()
 
         if deterministic or temperature <= 0.0:
             g_all = all_logits

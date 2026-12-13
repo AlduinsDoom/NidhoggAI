@@ -33,6 +33,7 @@ checkpoints/showcase_*.gif
 *.CT
 *.zip
 *.log
+logs/
 
 # OS / Editor
 .DS_Store

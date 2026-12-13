@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 
 from nidhogg.live.mem_reader import (
     LiveGameSnapshot,
@@ -323,7 +324,7 @@ class _INPUT(ctypes.Structure):
     _fields_ = [("type", wt.DWORD), ("union", _INPUT_UNION)]
 
 
-user32 = ctypes.windll.user32
+user32 = ctypes.WinDLL("user32", use_last_error=True)
 user32.SendInput.argtypes = [wt.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
 user32.SendInput.restype = wt.UINT
 user32.MapVirtualKeyW.argtypes = [wt.UINT, wt.UINT]
@@ -341,6 +342,7 @@ class SafeKeyboardDriver:
     def __init__(self, button_to_key: Dict[int, object]):
         self.button_to_key = button_to_key
         self.held_mask: int = 0
+        self.last_send: Optional[Tuple[int, int, int]] = None
 
     def _make_input(self, key: object, down: bool) -> _INPUT:
         vk, scan, ext = _key_spec_for(key)
@@ -351,11 +353,12 @@ class SafeKeyboardDriver:
             flags |= KEYEVENTF_KEYUP
         return _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(vk, scan, flags, 0, None)))
 
-    def apply_mask(self, mask: int) -> None:
+    def apply_mask(self, mask: int) -> Optional[Tuple[int, int, int]]:
         mask &= 0x3F
         diff = self.held_mask ^ mask
         if diff == 0:
-            return
+            self.last_send = None
+            return None
         # Send all releases then presses in ONE atomic Win32 SendInput batch so multi-key combos
         # (e.g. UP+ATTACK, DOWN+ATTACK, LEFT->RIGHT) land in the exact same GameMaker poll tick!
         events: List[_INPUT] = []
@@ -367,14 +370,80 @@ class SafeKeyboardDriver:
             bit = 1 << b
             if (diff & bit) and (mask & bit):
                 events.append(self._make_input(self.button_to_key[b], down=True))
+        res = None
         if events:
             arr = (_INPUT * len(events))(*events)
-            user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
+            ctypes.set_last_error(0)
+            sent = int(user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT)))
+            err = int(ctypes.get_last_error()) if sent != len(events) else 0
+            res = (sent, len(events), err)
+        self.last_send = res
         self.held_mask = mask
+        return res
 
     def release_all(self) -> None:
         if self.held_mask:
             self.apply_mask(0)
+
+
+def _mask_to_str(mask: int) -> str:
+    return "".join(c for b, c in enumerate("LRUDJA") if mask & (1 << b)) or "."
+
+
+class LiveFlightRecorder:
+    """Zero-overhead buffered JSONL black-box flight recorder for diagnosing live Steam Nidhogg matches."""
+
+    def __init__(self, log_path: Optional[Path]):
+        self.path = log_path
+        self.t0 = time.perf_counter()
+        self._buf: List[str] = []
+        self._fh = None
+        if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            # Keep previous session for side-by-side comparison
+            if self.path.exists() and self.path.name == "live_flight_latest.jsonl":
+                prev = self.path.with_name("live_flight_prev.jsonl")
+                try:
+                    if prev.exists():
+                        prev.unlink()
+                    self.path.rename(prev)
+                except Exception:
+                    pass
+            self._fh = open(self.path, "w", encoding="utf-8", buffering=65536)
+
+    def _emit(self, rec: dict, flush: bool = False) -> None:
+        if self._fh is None:
+            return
+        self._buf.append(json.dumps(rec, separators=(",", ":")))
+        if flush or len(self._buf) >= 60:
+            self.flush()
+
+    def flush(self) -> None:
+        if self._fh is not None and self._buf:
+            self._fh.write("\n".join(self._buf) + "\n")
+            self._fh.flush()
+            self._buf.clear()
+
+    def meta(self, info: dict) -> None:
+        self._emit({"t": 0, "type": "meta", **info}, flush=True)
+
+    def event(self, kind: str, **kwargs) -> None:
+        tms = int((time.perf_counter() - self.t0) * 1000.0)
+        self._emit({"t": tms, "type": "event", "kind": kind, **kwargs}, flush=True)
+
+    def frame(self, rec: dict) -> None:
+        rec["t"] = int((time.perf_counter() - self.t0) * 1000.0)
+        rec["type"] = "frame"
+        self._emit(rec, flush=False)
+
+    def close(self) -> None:
+        try:
+            self.flush()
+            if self._fh is not None:
+                self._fh.close()
+                self._fh = None
+        except Exception:
+            pass
 
 
 def is_pid_foreground(pid: int) -> bool:
@@ -493,6 +562,9 @@ class LiveHumanMotorAndObs:
         self.cam_x = 0.0
         self.cam_y = 0.0
         self.last_room_idx = -1
+        self.last_reported_delay = 0
+        self.last_ring_delay = 0
+        self.last_op_hide = 0
         self.rng = random.Random(1337)
 
     def set_player(self, pi: int) -> None:
@@ -671,6 +743,8 @@ class LiveHumanMotorAndObs:
         else:
             reported_delay = self.cur_delay
             ring_delay = min(max(0, reported_delay - self.os_lag_frames), len(self.vis_ring) - 1)
+        self.last_reported_delay = int(reported_delay)
+        self.last_ring_delay = int(ring_delay)
         (
             v_gmid, cam_x, cam_y, row, vp0, vp1,
             vweaps, vdoors_live, vsmoosh, vclouds, vdefs, vgrass,
@@ -765,6 +839,7 @@ class LiveHumanMotorAndObs:
 
         me_vis, me_x, me_y = encode_p(me_p, 16)
         op_hide = wilds_hide_level(op_p)
+        self.last_op_hide = int(op_hide)
         op_vis = False
         op_rustle = False
         op_x = op_y = 0.0
@@ -1027,6 +1102,17 @@ def main() -> None:
         default="cpu",
         help="Inference device: cpu (default, <0.5ms on any PC & 0 GPU VRAM), auto, cuda, or mps",
     )
+    ap.add_argument(
+        "--no-auto-side",
+        action="store_true",
+        help="Disable automatic one-shot Yellow/Orange side detection at match start (force --player or F8)",
+    )
+    ap.add_argument(
+        "--flight-log",
+        type=str,
+        default="logs/live_flight_latest.jsonl",
+        help="Path for zero-overhead live match flight log ('none' to disable)",
+    )
     args = ap.parse_args()
 
     ckpt_path = Path(args.checkpoint)
@@ -1071,6 +1157,10 @@ def main() -> None:
                 ov_str = ", ".join(_key_display_name(vk) for vk in overlap)
                 print(f"[NidhoggLive] Note: Your Nidhogg P1 & P2 configs share key(s): {ov_str} (fine on controller; for shared keyboard, set distinct P1/P2 keys in Nidhogg Options -> Controls).")
     print("[NidhoggLive] Hotkeys: F8 = Swap Yellow/Orange | F9 = Pause/Resume AI | F10 or Ctrl+C = Exit")
+    log_path = None if str(args.flight_log).strip().lower() in ("", "none", "off", "false") else Path(args.flight_log)
+    flight = LiveFlightRecorder(log_path)
+    if log_path is not None:
+        print(f"[NidhoggLive] Flight Recorder ON -> {log_path}")
     print("[NidhoggLive] Waiting for Steam Nidhogg.exe (Local/Singleplayer match on ANY map — focus game window)...")
 
     kbd = SafeKeyboardDriver(key_map)
@@ -1078,19 +1168,40 @@ def main() -> None:
     auto_os_lag = args.os_lag_frames < 0
     init_os_lag = 1 if auto_os_lag else max(0, min(4, args.os_lag_frames))
     bridge = LiveHumanMotorAndObs(pi=active_player, limits=limits, os_lag_frames=init_os_lag)
+    flight.meta({
+        "ckpt": active_ckpt_path.name,
+        "upd": upd_num,
+        "arch": int(model.arch_version),
+        "obs_dim": int(model.obs_actor_dim),
+        "mode": mode_tag,
+        "limits": dataclasses.asdict(limits),
+        "frame_skip": int(eff_frame_skip),
+        "temperature": float(args.temperature),
+        "deterministic": bool(args.deterministic),
+        "device": str(device),
+        "keys_arg": args.keys,
+        "keys_src": key_src,
+        "keys_map": format_key_binding(key_map),
+        "init_player": int(active_player),
+        "auto_os_lag": bool(auto_os_lag),
+        "init_os_lag": int(init_os_lag),
+    })
     hx = model.init_hidden(1, device)
     paused = False
     f8_was_down = False
     f9_was_down = False
     tick = 0
     desired_mask = 0
-    # Active input-response side detector + live OS SendInput->GameMaker lag auto-calibrator!
+    last_brain: dict = {}
+    send_warned = False
+    # One-shot multi-signal input-response side detector (auto-locks in <1s per match, NEVER flips mid-match!)
     corr_score = [0.0, 0.0]
     prev_p_state: Dict[int, Tuple[float, float, int, bool, int]] = {}
-    sent_hist: deque = deque([0] * 8, maxlen=8)
-    lag_samples: deque = deque(maxlen=15)
+    sent_hist: deque = deque([0] * 10, maxlen=10)
+    lag_samples: deque = deque(maxlen=21)
     last_logged_lag: int = -1
-    manual_side_lock = False
+    manual_side_lock = bool(args.no_auto_side)
+    was_in_cutscene = False
     online_locked = False
     online_streak = 0
     offline_streak = 0
@@ -1113,6 +1224,7 @@ def main() -> None:
                 return
             time.sleep(0.5)
         print(f"[NidhoggLive] Attached to Nidhogg.exe (PID={reader.pid})! Enter any offline/local match & focus Nidhogg window.")
+        flight.event("attached", pid=int(reader.pid or 0))
 
         while True:
             t0 = time.perf_counter()
@@ -1132,6 +1244,7 @@ def main() -> None:
                 hx = model.init_hidden(1, device)
                 side_str = "Yellow (P0, Goal -> RIGHT)" if active_player == 0 else "Orange (P1, Goal <- LEFT)"
                 print(f"\n[NidhoggLive] Manual swap (F8) -> AI controlling {side_str}")
+                flight.event("side_swap_manual", active_player=int(active_player))
             f8_was_down = f8_down
             f9_down = bool(user32.GetAsyncKeyState(VK_F9) & 0x8000)
             if f9_down and not f9_was_down:
@@ -1204,7 +1317,9 @@ def main() -> None:
                     last_sys_frame = -1
                     corr_score = [0.0, 0.0]
                     prev_p_state.clear()
-                    manual_side_lock = False
+                    lag_samples.clear()
+                    manual_side_lock = bool(args.no_auto_side)
+                    was_in_cutscene = False
                     hx = model.init_hidden(1, device)
                 if (t0 - last_status) > 3.0:
                     last_status = t0
@@ -1228,10 +1343,12 @@ def main() -> None:
                         eff_frame_skip = ckpt_fs
                     hx = model.init_hidden(1, device)
                     print(f"\n[NidhoggLive] Map [{det_map.upper()}] -> routed to specialist {active_ckpt_path.name} (upd={upd_num}, {60//eff_frame_skip}Hz, delay={limits.vis_delay_min}-{limits.vis_delay_max}f)!")
+                    flight.event("map_route", map=det_map, ckpt=active_ckpt_path.name, upd=int(upd_num), fs=int(eff_frame_skip))
                 elif det_map is not None:
                     active_map_name = det_map
 
             # Lock cleanly to exact 60.0 Hz Nidhogg.exe sys_frame (prevents drift & pause-menu GRU corruption!)
+            dsf = 1
             if snap.sys_frame > 0:
                 if snap.sys_frame == last_sys_frame:
                     if (t0 - last_frame_time) > 0.15:
@@ -1243,84 +1360,121 @@ def main() -> None:
                     bridge.last_room_idx = -1
                     corr_score = [0.0, 0.0]
                     prev_p_state.clear()
-                    manual_side_lock = False
+                    lag_samples.clear()
+                    manual_side_lock = bool(args.no_auto_side)
+                    was_in_cutscene = False
                     hx = model.init_hidden(1, device)
+                    flight.event("sys_frame_reset", prev_sf=int(last_sys_frame), new_sf=int(snap.sys_frame))
+                    dsf = 1
+                elif last_sys_frame > 0:
+                    dsf = int(snap.sys_frame - last_sys_frame)
                 last_sys_frame = snap.sys_frame
                 last_frame_time = t0
+            else:
+                dsf = 0
 
-            # Active Input-Response Auto-Detector: check which player (P0 Yellow vs P1 Orange) actually obeys our keys!
-            # In Steam Nidhogg, WASD controls Yellow (P0 -> RIGHT) on left-spawn OR Orange (P1 <- LEFT) on right-spawn.
-            # Skip ST_ENTRANCE_RUN (23) & ST_SPAWN_RUN_IN (93) — both fencers auto-run on rails during the intro cutscene!
-            in_cutscene = any(p.state in (23, 93) for p in snap.players)
-            if not manual_side_lock and not in_cutscene and len(snap.players) >= 2:
-                # Compare response to keys sent 2 frames ago (accounts for 1-2f Win32 SendInput -> GM physics latency)
-                lag_mask = sent_hist[2]
+            # One-Shot Multi-Signal Side Auto-Detector (runs ONCE at match start, locks permanently for entire match!)
+            # Handles Nidhogg Local Multiplayer / rematch Yellow<->Orange side assignments with 0 mid-match flips!
+            in_cutscene = any(p.state == 93 for p in snap.players)
+            if was_in_cutscene and not in_cutscene:
+                corr_score = [0.0, 0.0]
+                manual_side_lock = bool(args.no_auto_side)
+            was_in_cutscene = in_cutscene
+            both_alive = len(snap.players) >= 2 and all(
+                (not _is_collapsing_or_stabbed(p.state)) and p.state not in (23, 79, 93) for p in snap.players
+            )
+            if not manual_side_lock and both_alive:
+                # 1) Compare horizontal motion / air-drift response to keys sent 1f ago (true ~1f Win32->GM lag)
+                lag_mask = sent_hist[1]
                 cmd_dir = (1 if (lag_mask & (1 << BUTTON_RIGHT)) else 0) - (1 if (lag_mask & (1 << BUTTON_LEFT)) else 0)
-                cmd_jmp = bool(lag_mask & (1 << BUTTON_JUMP))
-                cmd_atk = bool(lag_mask & (1 << BUTTON_ATTACK))
-                if cmd_dir != 0 or cmd_jmp or cmd_atk:
-                    corr_score[0] *= 0.92
-                    corr_score[1] *= 0.92
+                if cmd_dir != 0:
+                    corr_score[0] *= 0.96
+                    corr_score[1] *= 0.96
                     for p in snap.players:
                         prev = prev_p_state.get(p.player_idx)
-                        if prev is None or _is_collapsing_or_stabbed(p.state) or p.state in (23, 93):
+                        if prev is None:
                             continue
                         px0, vx0, st0, g0, _ = prev
                         dvx = p.hspd - vx0
-                        s_add = 0.0
-                        if cmd_dir != 0:
-                            # Moving or accelerating in our exact commanded direction (or opposing it!)
-                            if (p.hspd * cmd_dir) > 0.35 or (dvx * cmd_dir) > 0.15:
-                                s_add += 1.0
-                            elif (p.hspd * cmd_dir) < -0.35:
-                                s_add -= 0.7
-                        if cmd_jmp and g0 and (not p.on_ground) and p.vspd < -2.0:
-                            s_add += 3.0  # unmistakable jump response!
-                        if cmd_atk and st0 != p.state and p.state in (48, 67, 14, 49, 70, 72, 73):
-                            s_add += 2.5  # unmistakable attack/lunge/divekick response!
-                        corr_score[p.player_idx] += s_add
-                    other = 1 - active_player
-                    if corr_score[other] > corr_score[active_player] + 4.0 and corr_score[other] > 3.0:
-                        kbd.release_all()
-                        active_player = other
-                        bridge.set_player(active_player)
-                        bridge.reset()
-                        hx = model.init_hidden(1, device)
-                        corr_score = [0.0, 0.0]
-                        lag_samples.clear()
-                        side_str = "Yellow (P0, Goal -> RIGHT)" if active_player == 0 else "Orange (P1, Goal <- LEFT)"
-                        print(f"\n[NidhoggLive] Auto-detected keys control {side_str}! Switched AI cleanly.")
-
-            # Live Auto-Calibration of Win32 SendInput -> GameMaker OS input lag (0..4 frames):
-            # sent_hist[0] was sent on frame F-1 -> 0 extra OS lag matches FastNidhoggSim 1-to-1;
-            # sent_hist[k] rising edge causing an instant physics event in snap(F) => exact k frames of OS lag!
-            if auto_os_lag and not in_cutscene:
+                        if (p.hspd * cmd_dir) > 0.15 or (dvx * cmd_dir) > 0.15:
+                            corr_score[p.player_idx] += 1.0
+                        elif (p.hspd * cmd_dir) < -0.15:
+                            corr_score[p.player_idx] -= 0.7
+                # 2) Compare discrete Jump / Attack / Stance transitions (+3.0 strong unambiguous signal!)
                 for p in snap.players:
-                    if p.player_idx != active_player or _is_collapsing_or_stabbed(p.state) or p.state in (23, 93):
+                    prev = prev_p_state.get(p.player_idx)
+                    if prev is None:
+                        continue
+                    _, _, st0, _, stance0 = prev
+                    ev_b = -1
+                    gp = 0
+                    if st0 != p.state and p.state in (43, 44, 11):
+                        ev_b, gp = BUTTON_JUMP, 1
+                    elif st0 != p.state and p.state in (48, 67, 14, 49, 70, 72, 73):
+                        ev_b, gp = BUTTON_ATTACK, 1
+                    elif st0 == 29 and p.state == 29 and p.stance != stance0:
+                        s_ord = {2: 0, 3: 1, 1: 2}
+                        if p.stance in s_ord and stance0 in s_ord:
+                            ev_b = BUTTON_UP if s_ord[p.stance] > s_ord[stance0] else BUTTON_DOWN
+                            gp = 0
+                    if ev_b >= 0:
+                        bit = 1 << ev_b
+                        if any((sent_hist[k] & bit) and not (sent_hist[k + 1] & bit) for k in range(gp, gp + 4)):
+                            corr_score[p.player_idx] += 3.0
+                other = 1 - active_player
+                if corr_score[active_player] > corr_score[other] + 6.0 and corr_score[active_player] > 6.0:
+                    manual_side_lock = True  # Confirmed current side -> permanently locked for match!
+                    side_str = "Yellow (P0, Goal -> RIGHT)" if active_player == 0 else "Orange (P1, Goal <- LEFT)"
+                    print(f"\n[NidhoggLive] Verified keys control {side_str} — locked for match.")
+                    flight.event("side_lock_auto", active_player=int(active_player), swapped=False, scores=[round(corr_score[0], 1), round(corr_score[1], 1)])
+                elif corr_score[other] > corr_score[active_player] + 6.0 and corr_score[other] > 6.0:
+                    kbd.release_all()
+                    active_player = other
+                    bridge.set_player(active_player)
+                    bridge.reset()
+                    hx = model.init_hidden(1, device)
+                    sc_snap = [round(corr_score[0], 1), round(corr_score[1], 1)]
+                    corr_score = [0.0, 0.0]
+                    lag_samples.clear()
+                    last_logged_lag = -1
+                    manual_side_lock = True  # Swapped + permanently locked -> never flips mid-match!
+                    side_str = "Yellow (P0, Goal -> RIGHT)" if active_player == 0 else "Orange (P1, Goal <- LEFT)"
+                    print(f"\n[NidhoggLive] Auto-detected keys control {side_str}! Swapped & locked for match.")
+                    flight.event("side_lock_auto", active_player=int(active_player), swapped=True, scores=sc_snap)
+
+            # Exact Live Auto-Calibration of Win32 SendInput -> GameMaker OS input lag (0..4 frames):
+            # Only calibrate AFTER side is locked (or confirmed) so we never calibrate against the human's actions!
+            if auto_os_lag and manual_side_lock and not in_cutscene:
+                for p in snap.players:
+                    if p.player_idx != active_player or _is_collapsing_or_stabbed(p.state) or p.state in (23, 79, 93):
                         continue
                     prev = prev_p_state.get(p.player_idx)
                     if prev is None:
                         continue
                     _, _, st0, g0, stance0 = prev
                     event_btn = -1
-                    if g0 and (not p.on_ground) and p.vspd < -3.0 and p.state in (43, 44, 11):
+                    gm_pipe = 0
+                    if st0 != p.state and p.state in (43, 44, 11):
                         event_btn = BUTTON_JUMP
+                        gm_pipe = 1
                     elif st0 != p.state and p.state in (48, 67, 14, 49, 70, 72, 73):
                         event_btn = BUTTON_ATTACK
+                        gm_pipe = 1
                     elif st0 == 29 and p.state == 29 and p.stance != stance0:
                         # Exact Nidhogg stance enum: LOW=2 (0), MID=3 (1), HIGH=1 (2)
                         s_ord = {2: 0, 3: 1, 1: 2}
                         if p.stance in s_ord and stance0 in s_ord:
                             event_btn = BUTTON_UP if s_ord[p.stance] > s_ord[stance0] else BUTTON_DOWN
+                            gm_pipe = 0
                     if event_btn >= 0:
                         bit = 1 << event_btn
-                        for k in range(5):
+                        for k in range(gm_pipe, 6):
                             if (sent_hist[k] & bit) and not (sent_hist[k + 1] & bit):
-                                lag_samples.append(k)
-                                if len(lag_samples) >= 3:
+                                true_os_lag = max(0, min(4, k - gm_pipe))
+                                lag_samples.append(true_os_lag)
+                                if len(lag_samples) >= 5:
                                     s_sorted = sorted(lag_samples)
-                                    med = s_sorted[len(s_sorted) // 2]
-                                    med = max(0, min(4, int(med)))
+                                    med = int(s_sorted[len(s_sorted) // 2])
                                     if med != bridge.os_lag_frames or (last_logged_lag == -1 and len(lag_samples) == 5):
                                         bridge.os_lag_frames = med
                                         last_logged_lag = med
@@ -1333,6 +1487,7 @@ def main() -> None:
                                             f"\n[NidhoggLive] Auto-calibrated OS input lag -> {med}f (~{med * 16.7:.0f}ms) "
                                             f"from {len(lag_samples)} live actions ({cal_note})!"
                                         )
+                                        flight.event("os_lag_cal", med=int(med), samples=list(lag_samples), btn=int(event_btn))
                                 break
 
             for p in snap.players:
@@ -1346,23 +1501,93 @@ def main() -> None:
             if room_changed:
                 rname = ALL_ROOM_NAMES[snap.room_id]
                 print(f"\n[NidhoggLive] Active in [{active_map_name.upper()}] {rname} (ckpt={active_ckpt_path.name}, upd={upd_num}, human_limits={limits.enabled})")
+                flight.event("room_enter", rid=int(snap.room_id), room=rname, map=active_map_name, pi=int(active_player), ckpt=active_ckpt_path.name)
 
+            inf_ms = 0.0
             if tick % max(1, eff_frame_skip) == 0:
+                t_inf0 = time.perf_counter()
                 with torch.no_grad():
-                    act, _, _, _, hx = model.forward_step(
+                    act, _, ent_t, _, hx = model.forward_step(
                         obs_t.to(device), None, hx,
                         deterministic=args.deterministic, temperature=args.temperature,
-                        need_logp=False, need_entropy=False,
+                        need_logp=False, need_entropy=(log_path is not None),
+                        save_logits=(log_path is not None),
                     )
                     # Map canonical factored action using actual goal direction (0=RIGHT, 1=LEFT)!
                     side_idx = 0 if bridge.goal_dir > 0.0 else 1
                     pair = torch.zeros((1, 2, 4), dtype=torch.long)
                     pair[0, side_idx] = act[0].cpu()
                     desired_mask = int(factored_to_raw_masks(pair)[0, side_idx].item())
+                    if log_path is not None and getattr(model, "_last_logits", None) is not None:
+                        lg = model._last_logits[0].cpu()
+                        temp = max(1e-4, float(args.temperature)) if (not args.deterministic and args.temperature > 0.0) else 1.0
+                        sl = lg / temp
+                        ph = F.softmax(sl[0:3], dim=-1).tolist()
+                        pv = F.softmax(sl[3:6], dim=-1).tolist()
+                        pj = float(F.softmax(sl[6:8], dim=-1)[1].item())
+                        pa = float(F.softmax(sl[8:10], dim=-1)[1].item())
+                        last_brain = {
+                            "ph": [round(x, 2) for x in ph],
+                            "pv": [round(x, 2) for x in pv],
+                            "pj": round(pj, 2),
+                            "pa": round(pa, 2),
+                            "ent": round(float(ent_t[0].item()), 2) if ent_t is not None else 0.0,
+                        }
+                inf_ms = (time.perf_counter() - t_inf0) * 1000.0
 
             actual_mask = bridge.filter_motor(desired_mask)
             sent_hist.appendleft(actual_mask)
-            kbd.apply_mask(actual_mask)
+            send_res = kbd.apply_mask(actual_mask)
+            if send_res is not None and send_res[0] != send_res[1]:
+                flight.event("sendinput_fail", sent=send_res[0], expected=send_res[1], err=send_res[2], mask=_mask_to_str(actual_mask))
+                if not send_warned:
+                    send_warned = True
+                    print(f"\n[WARN] Win32 SendInput only delivered {send_res[0]}/{send_res[1]} keys (err={send_res[2]}) — is Nidhogg running as Administrator?")
+
+            if log_path is not None:
+                ov = obs_t[0]
+                p_recs = {}
+                for p in snap.players:
+                    p_recs[f"p{p.player_idx}"] = {
+                        "x": round(p.x, 1), "y": round(p.y, 1),
+                        "vx": round(p.hspd, 2), "vy": round(p.vspd, 2),
+                        "f": 1 if p.facing >= 0 else -1,
+                        "st": int(p.state), "stc": int(p.stance),
+                        "g": 1 if p.on_ground else 0,
+                        "sw": 1 if p.has_weapon else 0,
+                        "wv": 1 if p.weap_visible else 0,
+                        "wx": round(p.weapon_x, 1), "wy": round(p.weapon_y, 1),
+                    }
+                frec = {
+                    "tk": int(tick), "sf": int(snap.sys_frame), "dsf": int(dsf),
+                    "inf": round(inf_ms, 2),
+                    "rid": int(snap.room_id), "row": int(snap.leading_player),
+                    "cam": [round(bridge.cam_x, 1), round(bridge.cam_y, 1)],
+                    "pi": int(active_player), "gd": 1 if bridge.goal_dir > 0 else -1,
+                    "ol": int(bridge.os_lag_frames), "rd": int(bridge.last_reported_delay), "rg": int(bridge.last_ring_delay),
+                    "cs": [round(corr_score[0], 1), round(corr_score[1], 1)],
+                    **p_recs,
+                    "nw": len(snap.weapons),
+                    "fly": [[round(w.x, 1), round(w.y, 1), round(w.hspd, 1), int(w.player_idx)] for w in snap.weapons if w.kind == "flying"][:2],
+                    "ob": {
+                        "mv": round(float(ov[16].item()), 1),
+                        "ov": round(float(ov[44].item()), 1),
+                        "oh": int(bridge.last_op_hide),
+                        "dx": round(float(ov[72].item()) * 160.0, 1),
+                        "dy": round(float(ov[73].item()) * 100.0, 1),
+                        "sw": int(ov[76].item() > 0.5),
+                        "pf": [int(ov[184].item() > 0.5), int(ov[187].item() > 0.5), int(ov[190].item() > 0.5), int(ov[193].item() > 0.5)],
+                        "wf": int(ov[96].item() > 0.5),
+                        "e0": _mask_to_str(bridge.eff_ring[0]),
+                    },
+                    "br": last_brain,
+                    "des": _mask_to_str(desired_mask),
+                    "act": _mask_to_str(actual_mask),
+                    "hld": _mask_to_str(kbd.held_mask),
+                }
+                if send_res is not None:
+                    frec["si"] = [send_res[0], send_res[1], send_res[2]]
+                flight.frame(frec)
             if (t0 - last_status) > 1.5:
                 last_status = t0
                 rname = ALL_ROOM_NAMES[snap.room_id]
@@ -1386,6 +1611,8 @@ def main() -> None:
         print("\n[NidhoggLive] Interrupted — releasing keys.")
     finally:
         kbd.release_all()
+        flight.event("shutdown", ticks=int(tick))
+        flight.close()
         if winmm is not None:
             try:
                 winmm.timeEndPeriod(1)

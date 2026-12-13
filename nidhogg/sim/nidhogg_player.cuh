@@ -1151,7 +1151,8 @@ NH_HD inline void state_behavior(SimEnvState& env, EnvWeapons& weap, int pi) {
         break;
 
     case ST_ROLL: // 59
-        p.hspd = (float)p.facing_x_scale * 2.0f;
+        // Exact stateBehavior STATES=[59] (0x14092832a: lea r8d, [r15+0x3] -> facing * 3.0f; verified 339/339 live frames!)
+        p.hspd = (float)p.facing_x_scale * 3.0f;
         set_flesh_sprite(p, SPR_sManSlideCancel);
         if (!p.on_ground) { grab_ledge_or_fall(env, p); break; }
         if (btn_pressed(p, BTN_FORWARD) || btn_pressed(p, BTN_DOWN)) p.button_held_counter = 1;

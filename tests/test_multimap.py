@@ -461,3 +461,27 @@ def test_god_live_parity_xray_and_min_hold():
         prev = cur
     assert short_pulses == 0
     sim2.close()
+
+
+def test_cartwheel_3px_and_cheater_lunge_parity():
+    """Verify exact Nidhogg.exe ST_ROLL=3.0 px/f speed (0x14092832a) and ST_ROLL->ST_LUNGE Cheater Lunge slide (~33-34px)."""
+    sim = FastNidhoggSim(num_envs=1, device="cpu", start_mode=1, max_steps=0, limits=HumanLimitsConfig.raw_parity(), map_id="castle")
+    sim.reset(seed=7)
+    sim.set_room(0, 3, right_of_way=0)
+    # Place P0 in ST_ROLL (59) moving RIGHT on flat Castle Center floor (y=192), P1 far away so no clash
+    sim.set_player_pose(0, 0, x=860.0, y=192.0, hspd=2.0, vspd=0.0, state=59, stance=2, weap_type=2, facing=1, weap_vis=0)
+    sim.set_player_pose(0, 1, x=1040.0, y=192.0, hspd=0.0, vspd=0.0, state=29, stance=3, weap_type=2, facing=-1, weap_vis=1)
+    # Tick 3 frames of ST_ROLL -> exact 3.0 px/f speed (not 2.0!)
+    for _ in range(3):
+        sim.step(_act_pair(0, 0), frame_skip=1, auto_reset=False)
+    p0_roll = sim.get_debug_state(0)["p0"]
+    assert abs(p0_roll["hspd"] - 3.0) < 1e-4, f"Expected exact 3.0 px/f ST_ROLL speed, got {p0_roll['hspd']}"
+    x_before_lunge = float(p0_roll["x"])
+    # Trigger Cheater Lunge (ATTACK during ST_ROLL -> ST_LUNGE carrying 3.0 px/f momentum!)
+    sim.step(_act_pair(1 << BUTTON_ATTACK, 0), frame_skip=1, auto_reset=False)
+    for _ in range(18):
+        sim.step(_act_pair(0, 0), frame_skip=1, auto_reset=False)
+    p0_after = sim.get_debug_state(0)["p0"]
+    slide_px = float(p0_after["x"]) - x_before_lunge
+    assert slide_px >= 30.0, f"Cheater Lunge (ST_ROLL->ST_LUNGE) should slide ~33-34px (was ~18px at 2.0f), got {slide_px:.1f}px"
+    sim.close()
