@@ -179,28 +179,16 @@ if not exist "%CKPT%" (
 
 echo.
 echo   Which player slot should the AI control?
-echo     [1] Player 1  (Auto-reads your Nidhogg P1 keys; default WASD + F/G)
-echo     [2] Player 2  (Auto-reads your Nidhogg P2 keys; default Arrows + M/N)
-echo     [3] Force Standard P1  (WASD + F Attack + G Jump)
-echo     [4] Force Standard P2  (Arrow Keys + M Attack + N Jump)
+echo     [1] Player 1  (WASD + F Attack + G Jump)        [Default]
+echo     [2] Player 2  (Arrow Keys + M Attack + N Jump)
 echo.
 set "KCHOICE="
-set /p KCHOICE="Enter choice [1-4, default 1]: "
+set /p KCHOICE="Enter choice [1-2, default 1]: "
 set "KEYS=p1"
 set "PLAYER_SLOT=0"
 set "SLOT_LABEL=Player 1 (Yellow)"
 if "%KCHOICE%"=="2" (
     set "KEYS=p2"
-    set "PLAYER_SLOT=1"
-    set "SLOT_LABEL=Player 2 (Orange)"
-)
-if "%KCHOICE%"=="3" (
-    set "KEYS=wasd"
-    set "PLAYER_SLOT=0"
-    set "SLOT_LABEL=Player 1 (Yellow)"
-)
-if "%KCHOICE%"=="4" (
-    set "KEYS=arrows"
     set "PLAYER_SLOT=1"
     set "SLOT_LABEL=Player 2 (Orange)"
 )

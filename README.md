@@ -32,7 +32,7 @@ Requires **Windows 10/11 (64-bit)** and a Steam copy of *Nidhogg*.
    - Double-click **`PLAY_NIDHOGG_AI.bat`**, press **`1`** (or `2`–`8`), choose **`[1] Player 1`** or **`[2] Player 2`** *(automatically reads your Steam Nidhogg keybinds — no rebinding required!)*, then **click back into the Nidhogg window**.
 
 ### Controls & Hotkeys
-- **AI Keys:** Automatically read from your local Steam *Nidhogg* `controlsPlayer1.txt` / `controlsPlayer2.txt` (falling back to standard P1 `WASD + F/G` or P2 `Arrow Keys + M/N`). No rebinding needed!
+- **AI Keys:** Uses standard Steam *Nidhogg* controls automatically — **Player 1:** `WASD + F (Attack) + G (Jump)`, **Player 2:** `Arrow Keys + M (Attack) + N (Jump)` (and auto-reads custom `bindingsPlayer1/2.json` if you rebound them in-game). No rebinding needed!
 - **`F8`** — Swap which side the AI controls (Yellow ↔ Orange). *(Also auto-detects within ~0.4s.)*
 - **`F9`** — Pause / Resume AI.
 - **`F10`** — Quit cleanly and release all keys.

@@ -21,11 +21,11 @@ import argparse
 import ctypes
 import ctypes.wintypes as wt
 import dataclasses
+import json
 import math
 import os
 import random
 import re
-import struct
 import time
 from collections import deque
 from pathlib import Path
@@ -171,65 +171,74 @@ KEY_PRESETS: Dict[str, Dict[int, object]] = {
 KEY_CHOICES = ["p1", "p2", "wasd", "arrows", "arrows_rshift", "arrows_space"]
 
 
-def _parse_gm_ds_map(hex_str: str) -> Dict[str, int]:
-    """Decode GameMaker Studio ds_map_write hex string from Nidhogg controlsPlayer1/2.txt."""
-    raw = bytes.fromhex(hex_str.strip())
-    if len(raw) < 8:
-        return {}
-    _, count = struct.unpack_from("<II", raw, 0)
-    pos = 8
-    out: Dict[str, int] = {}
-    for _ in range(count):
-        if pos + 4 > len(raw):
-            break
-        kt = struct.unpack_from("<I", raw, pos)[0]
-        pos += 4
-        if kt == 1:
-            slen = struct.unpack_from("<I", raw, pos)[0]
-            pos += 4
-            k = raw[pos : pos + slen].decode("utf-8", errors="ignore")
-            pos += slen
-        else:
-            k = str(int(struct.unpack_from("<d", raw, pos)[0]))
-            pos += 8
-        vt = struct.unpack_from("<I", raw, pos)[0]
-        pos += 4
-        if vt == 1:
-            slen = struct.unpack_from("<I", raw, pos)[0]
-            pos += 4
-            v_str = raw[pos : pos + slen].decode("utf-8", errors="ignore")
-            pos += slen
-            continue
-        v = int(round(struct.unpack_from("<d", raw, pos)[0]))
-        pos += 8
-        out[k] = v
-    return out
+def _extract_kb_vk(entry: object) -> Optional[int]:
+    """Extract a Win32 virtual-key code from a Nidhogg v1.08 bindingsPlayer{1|2}.json entry."""
+    if isinstance(entry, (int, float)):
+        iv = int(round(entry))
+        return iv if 1 <= iv <= 254 else None
+    if isinstance(entry, str):
+        s = entry.strip()
+        if s.lower().startswith("kb:"):
+            parts = s.split(":")
+            for p in reversed(parts):
+                if p.isdigit():
+                    iv = int(p)
+                    return iv if 1 <= iv <= 254 else None
+        elif s.isdigit():
+            iv = int(s)
+            return iv if 1 <= iv <= 254 else None
+        return None
+    if isinstance(entry, list):
+        for item in entry:
+            vk = _extract_kb_vk(item)
+            if vk is not None:
+                return vk
+        return None
+    if isinstance(entry, dict):
+        for k in ("kb", "keyboard", "key", "vk", "primary", "value", "code"):
+            if k in entry:
+                vk = _extract_kb_vk(entry[k])
+                if vk is not None:
+                    return vk
+    return None
 
 
 def load_nidhogg_player_controls(player_slot: int) -> Optional[Dict[int, int]]:
-    """Auto-read exact Player 1 or Player 2 keyboard VK bindings from %APPDATA%\\Nidhogg\\controlsPlayer{1|2}.txt."""
+    """Auto-read custom Nidhogg v1.08 keyboard bindings from %APPDATA%\\Nidhogg\\bindingsPlayer{1|2}.json if present.
+
+    NOTE: Deliberately ignores legacy 2014-2025 controlsPlayer1/2.txt files, which Nidhogg v1.08 no longer uses!
+    """
     appdata = os.environ.get("APPDATA", "")
     if not appdata:
         return None
-    cfg_path = Path(appdata) / "Nidhogg" / f"controlsPlayer{1 if player_slot == 1 else 2}.txt"
+    cfg_path = Path(appdata) / "Nidhogg" / f"bindingsPlayer{1 if player_slot == 1 else 2}.json"
     if not cfg_path.exists():
         return None
     try:
-        lines = [ln.strip() for ln in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
-        if not lines:
+        data = json.loads(cfg_path.read_text(encoding="utf-8", errors="ignore"))
+        if not isinstance(data, dict):
             return None
-        km = _parse_gm_ds_map(lines[0])
+        # Search top-level or nested 'kb'/'keyboard'/'bindings' dict
+        src = data
+        for sub in ("keyboard", "kb", "bindings"):
+            if isinstance(data.get(sub), dict):
+                src = data[sub]
+                break
+        lower_map = {str(k).lower(): v for k, v in src.items()}
         req = ("left", "right", "up", "down", "jump", "attack")
-        if not all(r in km and 1 <= km[r] <= 254 for r in req):
-            return None
-        return {
-            BUTTON_LEFT: km["left"],
-            BUTTON_RIGHT: km["right"],
-            BUTTON_UP: km["up"],
-            BUTTON_DOWN: km["down"],
-            BUTTON_JUMP: km["jump"],
-            BUTTON_ATTACK: km["attack"],
+        out: Dict[int, int] = {}
+        btn_map = {
+            "left": BUTTON_LEFT, "right": BUTTON_RIGHT, "up": BUTTON_UP,
+            "down": BUTTON_DOWN, "jump": BUTTON_JUMP, "attack": BUTTON_ATTACK,
         }
+        for r in req:
+            if r not in lower_map:
+                return None
+            vk = _extract_kb_vk(lower_map[r])
+            if vk is None:
+                return None
+            out[btn_map[r]] = vk
+        return out
     except Exception:
         return None
 
@@ -263,13 +272,13 @@ def resolve_key_binding(keys_arg: str) -> Tuple[Dict[int, object], str]:
     if keys_arg == "p1":
         auto = load_nidhogg_player_controls(1)
         if auto is not None:
-            return auto, "auto-read from Nidhogg controlsPlayer1.txt"
-        return dict(KEY_PRESETS["wasd"]), "Nidhogg P1 default (WASD + F/G)"
+            return auto, "auto-read from Nidhogg bindingsPlayer1.json"
+        return dict(KEY_PRESETS["wasd"]), "Nidhogg v1.08 P1 default (WASD + F/G)"
     if keys_arg == "p2":
         auto = load_nidhogg_player_controls(2)
         if auto is not None:
-            return auto, "auto-read from Nidhogg controlsPlayer2.txt"
-        return dict(KEY_PRESETS["arrows"]), "Nidhogg P2 default (Arrows + M/N)"
+            return auto, "auto-read from Nidhogg bindingsPlayer2.json"
+        return dict(KEY_PRESETS["arrows"]), "Nidhogg v1.08 P2 default (Arrows + M/N)"
     return dict(KEY_PRESETS[keys_arg]), f"preset '{keys_arg}'"
 
 
