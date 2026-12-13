@@ -1,0 +1,41 @@
+# Python & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Auto-extracted game geometry & collision masks (regenerated locally from your own Steam Nidhogg data.win!)
+nidhogg/sim/castle_assets.cuh
+nidhogg/sim/all_maps_assets.cuh
+
+# Compiled native simulator binaries (auto-built on first run)
+*.dll
+*.so
+*.dylib
+*.lib
+*.exp
+*.obj
+*.o
+nidhogg/sim/_build/
+
+# Large model checkpoints & training logs (host .pt checkpoints on GitHub Releases!)
+checkpoints/*.pt
+checkpoints/**/*.pt
+checkpoints/unrestricted/*.pt
+checkpoints/*.log
+checkpoints/**/*.log
+checkpoints/snap_*.pt
+checkpoints/showcase_*.gif
+*.pt
+*.CT
+*.zip
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
