@@ -7,10 +7,10 @@ echo   Offline / Local Practice Only (Online Play Automatically Disabled)
 echo ======================================================================
 echo.
 
-where python >nul 2>&1
+python --version >nul 2>&1
 if errorlevel 1 (
     echo [ERROR] Python 3.10+ was not found on your PATH.
-    echo Please install Python 3.11 from https://www.python.org/downloads/
+    echo Please install Python 3.11 or 3.12 from https://www.python.org/downloads/
     echo IMPORTANT: Check "Add Python to PATH" during installation, then re-run this file.
     echo.
     pause
