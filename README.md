@@ -29,10 +29,10 @@ Requires **Windows 10/11 (64-bit)** and a Steam copy of *Nidhogg*.
    - *(Coming Soon)* **Unrestricted `60 Hz / 0 ms` God AI (`[G]`)** checkpoints are currently training and will be released in a future update (they will go into **`checkpoints\unrestricted\`**).
 5. **Play!**
    - Open Steam *Nidhogg* and start a **Local** or **Singleplayer / Arcade** match on any map.
-   - Double-click **`PLAY_NIDHOGG_AI.bat`**, press **`1`** (or `2`–`8`), choose the AI's controls (`WASD` or `Arrows`), then **click back into the Nidhogg window**.
+   - Double-click **`PLAY_NIDHOGG_AI.bat`**, press **`1`** (or `2`–`8`), choose **`[1] Player 1`** or **`[2] Player 2`** *(automatically reads your Steam Nidhogg keybinds — no rebinding required!)*, then **click back into the Nidhogg window**.
 
 ### Controls & Hotkeys
-- **AI Keys:** `WASD` + `F` (Attack) + `G` (Jump) — or `Arrow Keys` + `F` + `G`.
+- **AI Keys:** Automatically read from your local Steam *Nidhogg* `controlsPlayer1.txt` / `controlsPlayer2.txt` (falling back to standard P1 `WASD + F/G` or P2 `Arrow Keys + M/N`). No rebinding needed!
 - **`F8`** — Swap which side the AI controls (Yellow ↔ Orange). *(Also auto-detects within ~0.4s.)*
 - **`F9`** — Pause / Resume AI.
 - **`F10`** — Quit cleanly and release all keys.

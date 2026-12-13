@@ -22,8 +22,10 @@ import ctypes
 import ctypes.wintypes as wt
 import dataclasses
 import math
+import os
 import random
 import re
+import struct
 import time
 from collections import deque
 from pathlib import Path
@@ -93,6 +95,8 @@ KEY_SPECS: Dict[str, Tuple[int, int, bool]] = {
     "s": (0x53, 0x1F, False),
     "f": (0x46, 0x21, False),
     "g": (0x47, 0x22, False),
+    "m": (0x4D, 0x32, False),
+    "n": (0x4E, 0x31, False),
     "z": (0x5A, 0x2C, False),
     "x": (0x58, 0x2D, False),
     "space": (0x20, 0x39, False),
@@ -101,14 +105,32 @@ KEY_SPECS: Dict[str, Tuple[int, int, bool]] = {
     "lshift": (0xA0, 0x2A, False),
     "rshift": (0xA1, 0x36, False),
     "enter": (0x0D, 0x1C, False),
+    "comma": (0xBC, 0x33, False),
+    "period": (0xBE, 0x34, False),
+    "slash": (0xBF, 0x35, False),
     "left": (0x25, 0x4B, True),
     "right": (0x27, 0x4D, True),
     "up": (0x26, 0x48, True),
     "down": (0x28, 0x50, True),
 }
 
-KEY_PRESETS: Dict[str, Dict[int, str]] = {
-    # Steam Nidhogg default Player 1 keys (WASD + G Jump + F Attack)
+# Win32 virtual keys that require KEYEVENTF_EXTENDEDKEY in SendInput (Arrows, Nav, RCtrl, RAlt, Numpad /)
+_EXTENDED_VKS = {
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+    0x2D, 0x2E, 0x6F, 0xA3, 0xA5,
+}
+
+_VK_NAMES: Dict[int, str] = {
+    0x08: "Backspace", 0x09: "Tab", 0x0D: "Enter", 0x10: "Shift", 0x11: "Ctrl", 0x12: "Alt",
+    0x20: "Space", 0x21: "PgUp", 0x22: "PgDn", 0x23: "End", 0x24: "Home",
+    0x25: "Left", 0x26: "Up", 0x27: "Right", 0x28: "Down", 0x2D: "Ins", 0x2E: "Del",
+    0xA0: "LShift", 0xA1: "RShift", 0xA2: "LCtrl", 0xA3: "RCtrl", 0xA4: "LAlt", 0xA5: "RAlt",
+    0xBA: ";", 0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".", 0xBF: "/", 0xC0: "`",
+    0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'",
+}
+
+KEY_PRESETS: Dict[str, Dict[int, object]] = {
+    # Steam Nidhogg factory default Player 1 keys (WASD + F Attack + G Jump)
     "wasd": {
         BUTTON_LEFT: "a",
         BUTTON_RIGHT: "d",
@@ -117,16 +139,25 @@ KEY_PRESETS: Dict[str, Dict[int, str]] = {
         BUTTON_JUMP: "g",
         BUTTON_ATTACK: "f",
     },
-    # Arrow keys + G/F (or Space/F)
+    # Steam Nidhogg factory default Player 2 keys (Arrow Keys + M Attack + N Jump)
     "arrows": {
         BUTTON_LEFT: "left",
         BUTTON_RIGHT: "right",
         BUTTON_UP: "up",
         BUTTON_DOWN: "down",
-        BUTTON_JUMP: "g",
-        BUTTON_ATTACK: "f",
+        BUTTON_JUMP: "n",
+        BUTTON_ATTACK: "m",
     },
-    # Arrow keys + Space Jump + F Attack
+    # Alternate Arrow Keys + RShift Attack + RCtrl Jump
+    "arrows_rshift": {
+        BUTTON_LEFT: "left",
+        BUTTON_RIGHT: "right",
+        BUTTON_UP: "up",
+        BUTTON_DOWN: "down",
+        BUTTON_JUMP: "rctrl",
+        BUTTON_ATTACK: "rshift",
+    },
+    # Alternate Arrow Keys + Space Jump + F Attack
     "arrows_space": {
         BUTTON_LEFT: "left",
         BUTTON_RIGHT: "right",
@@ -136,6 +167,118 @@ KEY_PRESETS: Dict[str, Dict[int, str]] = {
         BUTTON_ATTACK: "f",
     },
 }
+
+KEY_CHOICES = ["p1", "p2", "wasd", "arrows", "arrows_rshift", "arrows_space"]
+
+
+def _parse_gm_ds_map(hex_str: str) -> Dict[str, int]:
+    """Decode GameMaker Studio ds_map_write hex string from Nidhogg controlsPlayer1/2.txt."""
+    raw = bytes.fromhex(hex_str.strip())
+    if len(raw) < 8:
+        return {}
+    _, count = struct.unpack_from("<II", raw, 0)
+    pos = 8
+    out: Dict[str, int] = {}
+    for _ in range(count):
+        if pos + 4 > len(raw):
+            break
+        kt = struct.unpack_from("<I", raw, pos)[0]
+        pos += 4
+        if kt == 1:
+            slen = struct.unpack_from("<I", raw, pos)[0]
+            pos += 4
+            k = raw[pos : pos + slen].decode("utf-8", errors="ignore")
+            pos += slen
+        else:
+            k = str(int(struct.unpack_from("<d", raw, pos)[0]))
+            pos += 8
+        vt = struct.unpack_from("<I", raw, pos)[0]
+        pos += 4
+        if vt == 1:
+            slen = struct.unpack_from("<I", raw, pos)[0]
+            pos += 4
+            v_str = raw[pos : pos + slen].decode("utf-8", errors="ignore")
+            pos += slen
+            continue
+        v = int(round(struct.unpack_from("<d", raw, pos)[0]))
+        pos += 8
+        out[k] = v
+    return out
+
+
+def load_nidhogg_player_controls(player_slot: int) -> Optional[Dict[int, int]]:
+    """Auto-read exact Player 1 or Player 2 keyboard VK bindings from %APPDATA%\\Nidhogg\\controlsPlayer{1|2}.txt."""
+    appdata = os.environ.get("APPDATA", "")
+    if not appdata:
+        return None
+    cfg_path = Path(appdata) / "Nidhogg" / f"controlsPlayer{1 if player_slot == 1 else 2}.txt"
+    if not cfg_path.exists():
+        return None
+    try:
+        lines = [ln.strip() for ln in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+        if not lines:
+            return None
+        km = _parse_gm_ds_map(lines[0])
+        req = ("left", "right", "up", "down", "jump", "attack")
+        if not all(r in km and 1 <= km[r] <= 254 for r in req):
+            return None
+        return {
+            BUTTON_LEFT: km["left"],
+            BUTTON_RIGHT: km["right"],
+            BUTTON_UP: km["up"],
+            BUTTON_DOWN: km["down"],
+            BUTTON_JUMP: km["jump"],
+            BUTTON_ATTACK: km["attack"],
+        }
+    except Exception:
+        return None
+
+
+def _key_spec_for(key: object) -> Tuple[int, int, bool]:
+    if isinstance(key, str):
+        return KEY_SPECS[key]
+    vk = int(key) & 0xFF
+    scan = int(user32.MapVirtualKeyW(vk, 0)) & 0xFF
+    ext = vk in _EXTENDED_VKS
+    return vk, scan, ext
+
+
+def _key_display_name(key: object) -> str:
+    if isinstance(key, str):
+        return key.upper() if len(key) == 1 else key.capitalize()
+    vk = int(key) & 0xFF
+    if vk in _VK_NAMES:
+        return _VK_NAMES[vk]
+    if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
+        return chr(vk)
+    if 0x60 <= vk <= 0x69:
+        return f"Num{vk - 0x60}"
+    if 0x70 <= vk <= 0x7B:
+        return f"F{vk - 0x6F}"
+    return f"VK_0x{vk:02X}"
+
+
+def resolve_key_binding(keys_arg: str) -> Tuple[Dict[int, object], str]:
+    """Resolve --keys ('p1', 'p2', or explicit preset) into a 6-button mapping and human-readable source tag."""
+    if keys_arg == "p1":
+        auto = load_nidhogg_player_controls(1)
+        if auto is not None:
+            return auto, "auto-read from Nidhogg controlsPlayer1.txt"
+        return dict(KEY_PRESETS["wasd"]), "Nidhogg P1 default (WASD + F/G)"
+    if keys_arg == "p2":
+        auto = load_nidhogg_player_controls(2)
+        if auto is not None:
+            return auto, "auto-read from Nidhogg controlsPlayer2.txt"
+        return dict(KEY_PRESETS["arrows"]), "Nidhogg P2 default (Arrows + M/N)"
+    return dict(KEY_PRESETS[keys_arg]), f"preset '{keys_arg}'"
+
+
+def format_key_binding(mapping: Dict[int, object]) -> str:
+    names = [
+        (BUTTON_LEFT, "L"), (BUTTON_RIGHT, "R"), (BUTTON_UP, "U"),
+        (BUTTON_DOWN, "D"), (BUTTON_ATTACK, "ATK"), (BUTTON_JUMP, "JMP"),
+    ]
+    return ", ".join(f"{lbl}={_key_display_name(mapping[b])}" for b, lbl in names)
 
 
 class _KEYBDINPUT(ctypes.Structure):
@@ -174,6 +317,8 @@ class _INPUT(ctypes.Structure):
 user32 = ctypes.windll.user32
 user32.SendInput.argtypes = [wt.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
 user32.SendInput.restype = wt.UINT
+user32.MapVirtualKeyW.argtypes = [wt.UINT, wt.UINT]
+user32.MapVirtualKeyW.restype = wt.UINT
 user32.GetForegroundWindow.restype = wt.HWND
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 user32.GetWindowThreadProcessId.restype = wt.DWORD
@@ -184,12 +329,12 @@ user32.GetAsyncKeyState.restype = wt.SHORT
 class SafeKeyboardDriver:
     """Tracks held keys via SendInput scan codes and guarantees clean key release."""
 
-    def __init__(self, button_to_key: Dict[int, str]):
+    def __init__(self, button_to_key: Dict[int, object]):
         self.button_to_key = button_to_key
         self.held_mask: int = 0
 
-    def _make_input(self, key_name: str, down: bool) -> _INPUT:
-        vk, scan, ext = KEY_SPECS[key_name]
+    def _make_input(self, key: object, down: bool) -> _INPUT:
+        vk, scan, ext = _key_spec_for(key)
         flags = 0
         if ext:
             flags |= KEYEVENTF_EXTENDEDKEY
@@ -856,7 +1001,7 @@ def main() -> None:
     ap.add_argument("--checkpoint", type=str, default="checkpoints/latest.pt")
     ap.add_argument("--no-auto-map", action="store_true", help="Disable per-map specialist auto-routing (always use --checkpoint)")
     ap.add_argument("--player", type=int, default=0, choices=[0, 1], help="0=Yellow (P1), 1=Orange (P2)")
-    ap.add_argument("--keys", type=str, default="wasd", choices=list(KEY_PRESETS.keys()))
+    ap.add_argument("--keys", type=str, default="p1", choices=KEY_CHOICES, help="p1/p2 auto-read Nidhogg controlsPlayer1/2.txt (or explicit preset)")
     ap.add_argument("--frame-skip", type=int, default=0, help="0=auto-match checkpoint (2=30Hz human-limited, 1=60Hz God-Bot), or explicit 1/2")
     ap.add_argument("--deterministic", action="store_true")
     ap.add_argument("--temperature", type=float, default=1.0, help="Sampling temperature when stochastic (e.g. 0.45 for sharp unexploitable mixups)")
@@ -903,13 +1048,23 @@ def main() -> None:
         if (limits.enabled and limits.viewport_only)
         else (f"god-live({limits.vis_delay_min}-{limits.vis_delay_max}f,hold>={limits.min_hold_frames}f,xray)" if limits.enabled else "god-raw(0f,xray)")
     )
+    key_map, key_src = resolve_key_binding(args.keys)
     print(f"[NidhoggLive] Loaded {active_ckpt_path.name} (V{model.arch_version}, obs={model.obs_actor_dim}, update {upd_num}, mode={mode_tag}, {60//eff_frame_skip}Hz fs={eff_frame_skip}) on {device}")
     print(f"[NidhoggLive] All 5 Maps supported (Castle, Mines, Clouds, Wilds, Cemetery) | auto_map={not args.no_auto_map}")
-    print(f"[NidhoggLive] Controls ({args.keys}): {KEY_PRESETS[args.keys]} | Auto-locks onto Yellow (P0 ->) or Orange (<- P1)!")
+    print(f"[NidhoggLive] Controls ({args.keys}, {key_src}): {format_key_binding(key_map)}")
+    if args.keys == "p2":
+        p1_auto = load_nidhogg_player_controls(1)
+        if p1_auto is not None:
+            p1_vks = {_key_spec_for(v)[0] for v in p1_auto.values()}
+            p2_vks = {_key_spec_for(v)[0] for v in key_map.values()}
+            overlap = sorted(p1_vks & p2_vks)
+            if overlap:
+                ov_str = ", ".join(_key_display_name(vk) for vk in overlap)
+                print(f"[NidhoggLive] Note: Your Nidhogg P1 & P2 configs share key(s): {ov_str} (fine on controller; for shared keyboard, set distinct P1/P2 keys in Nidhogg Options -> Controls).")
     print("[NidhoggLive] Hotkeys: F8 = Swap Yellow/Orange | F9 = Pause/Resume AI | F10 or Ctrl+C = Exit")
     print("[NidhoggLive] Waiting for Steam Nidhogg.exe (Local/Singleplayer match on ANY map — focus game window)...")
 
-    kbd = SafeKeyboardDriver(KEY_PRESETS[args.keys])
+    kbd = SafeKeyboardDriver(key_map)
     active_player = args.player
     auto_os_lag = args.os_lag_frames < 0
     init_os_lag = 1 if auto_os_lag else max(0, min(4, args.os_lag_frames))

@@ -178,24 +178,42 @@ if not exist "%CKPT%" (
 )
 
 echo.
-echo   Which keyboard controls should the AI press?
-echo     [1] WASD + F (Attack) + G (Jump)      [Default Player 1]
-echo     [2] Arrow Keys + F (Attack) + G (Jump)
+echo   Which player slot should the AI control?
+echo     [1] Player 1  (Auto-reads your Nidhogg P1 keys; default WASD + F/G)
+echo     [2] Player 2  (Auto-reads your Nidhogg P2 keys; default Arrows + M/N)
+echo     [3] Force Standard P1  (WASD + F Attack + G Jump)
+echo     [4] Force Standard P2  (Arrow Keys + M Attack + N Jump)
 echo.
 set "KCHOICE="
-set /p KCHOICE="Enter choice [1-2, default 1]: "
-set "KEYS=wasd"
-if "%KCHOICE%"=="2" set "KEYS=arrows"
+set /p KCHOICE="Enter choice [1-4, default 1]: "
+set "KEYS=p1"
+set "PLAYER_SLOT=0"
+set "SLOT_LABEL=Player 1 (Yellow)"
+if "%KCHOICE%"=="2" (
+    set "KEYS=p2"
+    set "PLAYER_SLOT=1"
+    set "SLOT_LABEL=Player 2 (Orange)"
+)
+if "%KCHOICE%"=="3" (
+    set "KEYS=wasd"
+    set "PLAYER_SLOT=0"
+    set "SLOT_LABEL=Player 1 (Yellow)"
+)
+if "%KCHOICE%"=="4" (
+    set "KEYS=arrows"
+    set "PLAYER_SLOT=1"
+    set "SLOT_LABEL=Player 2 (Orange)"
+)
 
 echo.
 echo ======================================================================
 echo   Launching NidhoggAI: %CKPT%
-echo   Keys   : %KEYS%
+echo   Slot   : %SLOT_LABEL%  ^|  Keys: %KEYS%
 echo   Hotkeys: F8 = Swap Yellow/Orange  ^|  F9 = Pause  ^|  F10 = Exit
 echo   NOTE   : Click the Steam Nidhogg window to start!
 echo ======================================================================
 echo.
-python -u -m nidhogg.live.play_live --checkpoint "%CKPT%" --keys %KEYS% --temperature 0.85 --os-lag-frames -1 %EXTRA_FLAGS%
+python -u -m nidhogg.live.play_live --checkpoint "%CKPT%" --player %PLAYER_SLOT% --keys %KEYS% --temperature 0.85 --os-lag-frames -1 %EXTRA_FLAGS%
 echo.
 pause
 goto MENU
